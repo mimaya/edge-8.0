@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: edge
+Version: 8.0.0
+Requires-Python: >=3.11
+Requires-Dist: typer
+Requires-Dist: fastapi
+Requires-Dist: uvicorn
+Requires-Dist: httpx

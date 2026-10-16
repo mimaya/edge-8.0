@@ -1,0 +1,8 @@
+# Local secrets and runtime files
+config/app.env
+var/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/

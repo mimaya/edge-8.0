@@ -1,0 +1,110 @@
+[app]
+name = "edge-7"
+env = "dev"
+
+[http]
+host = "127.0.0.1"
+port = 8787
+
+[logging]
+level = "INFO"
+file = "var/log/edge.log"
+
+[core]
+name = "edge-core"
+heartbeat_interval_sec = 1.0
+
+[broker_session]
+provider = "test"
+eager_login = true
+
+[angel_session]
+api_key = "${ANGEL_API_KEY}"
+client_code = "${ANGEL_CLIENT_CODE}"
+password = "${ANGEL_PASSWORD}"
+totp_secret = "${ANGEL_TOTP_SECRET}"
+min_login_retry_sec = 15.0
+
+[instrument_manager]
+provider = "angel"
+preload = true
+download_path = "var/data/angel_instruments.json"
+download_url = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
+market_calendar_path = "config/market_calendar.toml"
+
+[candle_provider]
+provider = "test"
+completion_buffer_sec = 5
+max_candles_per_stream = 20
+request_rate_limit_per_sec = 3.0
+request_rate_limit_mode = "window"
+
+[tick_provider]
+provider = "stub"
+correlation_id = "edge_ticks"
+mode = "QUOTE"
+reconnect_backoff_min_sec = 1.0
+reconnect_backoff_max_sec = 30.0
+
+[indicator_engine]
+enabled = true
+
+[[indicators]]
+key = "ema3_nifty_1m"
+type = "ema"
+exchange = "NSE"
+symbol = "NIFTY 50"
+interval = 1
+period = 3
+source = "close"
+
+[[indicators]]
+key = "sma3_nifty_1m"
+type = "sma"
+exchange = "NSE"
+symbol = "NIFTY 50"
+interval = 1
+period = 3
+source = "close"
+
+[runtime]
+mode = "paper"
+paused = false
+
+[strategies.lowx18]
+enabled = true
+candle_inst_exchange = "NSE"
+candle_inst_name = "NIFTY 50"
+candle_interval = 5
+trade_inst_exchange = "NFO"
+trade_inst_name = "NIFTY"
+trade_inst_strike_offset = 50.0
+trade_inst_strike_steps = 50
+
+[strategies.dragon]
+enabled = true
+candle_inst_exchange = "NSE"
+candle_inst_name = "NIFTY 50"
+candle_interval = 5
+trade_inst_exchange = "NFO"
+trade_inst_name = "NIFTY"
+trade_inst_strike_offset = 50
+trade_inst_strike_steps = 50
+
+[strategies.mirror]
+enabled = true
+candle_inst_exchange = "NSE"
+candle_inst_name = "NIFTY 50"
+candle_interval = 5
+trade_inst_exchange = "NFO"
+trade_inst_name = "NIFTY"
+trade_inst_strike_offset = 0.0
+trade_inst_strike_steps = 50
+entry_qty = 1
+product_type = "INTRADAY"
+variety = "NORMAL"
+entry_order_type = "STOPLOSS_LIMIT"
+cutoff_hhmm = "15:10"
+dual_side_candles = 0
+min_risk_points = 0.0
+max_risk_points = 20.0
