@@ -1,8 +1,43 @@
-# Local secrets and runtime files
-config/app.env
-var/
-
-# Python artifacts
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
+config/*.env
+!config/*.env.example
+
+# Edge runtime data, caches & logs
+.edge_cache/
+logs/
+*.log
+
+# Testing & linting caches
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/settings.json
