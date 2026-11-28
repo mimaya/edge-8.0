@@ -1,15 +1,18 @@
+from __future__ import annotations
+
 import asyncio
-from dataclasses import asdict, is_dataclass
-from datetime import date, datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
 import json
 import logging
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-import uvicorn
+from pydantic import BaseModel, Field
 
+from edge.app import Application
 from edge.core.models import (
     CreateOrderRequest,
     ModifyOrderRequest,
@@ -20,321 +23,369 @@ from edge.core.models import (
     TimeInForce,
 )
 from edge.core.msg_bus import Event, QueuePolicy, Topic
+from edge.core.utils import IST, parse_iso_datetime
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("edge.api")
 
 
-def _json_default(obj: Any) -> Any:
-    if isinstance(obj, (datetime, date)):
-        return obj.isoformat()
-    if is_dataclass(obj):
-        return asdict(obj)
-    return str(obj)
+# ----------------------------------------------------------------------
+# Pydantic Request Schemas
+# ----------------------------------------------------------------------
 
 
 class PlaceOrderBody(BaseModel):
-    exchange: str
-    symbol: str
+    exchange: str = Field(..., examples=["NFO", "NSE"])
+    symbol: str = Field(..., examples=["RELIANCE-EQ", "NIFTY26NOV24000CE"])
     side: OrderSide
-    quantity: int
-    order_type: OrderType
-    product_type: ProductType
+    quantity: int = Field(..., gt=0)
+    order_type: OrderType = OrderType.MARKET
+    product_type: ProductType = ProductType.INTRADAY
     variety: OrderVariety = OrderVariety.NORMAL
     time_in_force: TimeInForce = TimeInForce.DAY
     price: float | None = None
     trigger_price: float | None = None
     order_tag: str | None = None
+    strategy_id: str = "manual"
+    paper: bool = False
 
 
 class ModifyOrderBody(BaseModel):
     exchange: str
     symbol: str
+    order_type: OrderType | None = None
+    product_type: ProductType | None = None
     variety: OrderVariety = OrderVariety.NORMAL
-    product_type: ProductType
     time_in_force: TimeInForce = TimeInForce.DAY
-    quantity: int | None = None
+    quantity: int | None = Field(default=None, gt=0)
     price: float | None = None
     trigger_price: float | None = None
-    order_type: OrderType | None = None
+    strategy_id: str | None = None
 
 
-class PublishEventBody(BaseModel):
-    topic: Topic
-    payload: Any
-    key: str | None = None
-    source: str | None = "cli"
-    meta: dict[str, Any] | None = None
-
-
-class RegisterCandleBody(BaseModel):
-    exchange: str = "NSE"
+class CandleSubscribeBody(BaseModel):
+    exchange: str
     symbol: str
-    interval: int = 5
-    buffer_size: int | None = 100
-    poll_now: bool = False
+    interval: int = Field(..., gt=0, description="Candle timeframe in minutes (e.g. 1, 5, 15)")
 
 
-class ApiServer:
-    def __init__(self, application, host="127.0.0.1", port=8000):
-        self.application = application
-        self.host = host
-        self.port = port
-        self.app = FastAPI(title="Edge API", version="8.0.0")
-        self.server = None
-        self.task = None
-        self._register_routes()
+# ----------------------------------------------------------------------
+# Application Lifespan & Factory
+# ----------------------------------------------------------------------
 
-    def _register_routes(self):
-        self.app.get("/")(self.welcome)
-        self.app.get("/status")(self.status)
-        self.app.get("/config/all")(self.get_all_configs)
-        self.app.get("/config/{key:path}")(self.get_config)
-        self.app.put("/config/{key:path}")(self.set_config)
 
-        # Instrument & Quote routes
-        self.app.get("/instruments/token/{token}")(self.get_instrument_by_token)
-        self.app.get("/instruments/symbol/{exchange}/{symbol}")(self.get_instrument_by_symbol)
-        self.app.get("/ltp/{exchange}/{symbol}")(self.get_ltp)
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    edge_app: Application = app.state.edge_app
+    await edge_app.start()
+    try:
+        yield
+    finally:
+        await edge_app.stop()
 
-        # Order management routes
-        self.app.get("/orders")(self.get_orders)
-        self.app.get("/orders/{order_id}")(self.get_order)
-        self.app.post("/orders")(self.place_order)
-        self.app.put("/orders/{order_id}")(self.modify_order)
-        self.app.delete("/orders/{order_id}")(self.cancel_order)
 
-        # Candle Streamer routes
-        self.app.post("/candles/register")(self.register_candle_stream)
-        self.app.get("/candles")(self.list_candle_streams)
-        self.app.delete("/candles/{reg_id}")(self.unregister_candle_stream)
+def create_api_app(edge_app: Application | None = None) -> FastAPI:
+    instance = edge_app or Application()
+    api = FastAPI(
+        title="Edge Trading Engine",
+        version="0.8.0",
+        lifespan=lifespan,
+    )
+    api.state.edge_app = instance
+    _register_routes(api)
+    return api
 
-        # Message Bus debug & streaming routes
-        self.app.post("/bus/publish")(self.bus_publish)
-        self.app.get("/bus/stream")(self.bus_stream)
 
-    async def welcome(self):
-        return {"message": "Welcome to the Edge API Server!"}
+def _get_edge(request: Request) -> Application:
+    return request.app.state.edge_app
 
-    async def status(self):
-        return self.application.status()
 
-    async def get_config(self, key: str):
-        return {"key": key, "value": self.application.config.get(key)}
+def _register_routes(api: FastAPI) -> None:
+    # ------------------------------------------------------------------
+    # Health & Diagnostics
+    # ------------------------------------------------------------------
 
-    async def get_all_configs(self):
-        return self.application.config.all()
-
-    async def set_config(self, key: str, payload: dict):
-        self.application.config.set(key, payload["value"])
+    @api.get("/health")
+    async def health(request: Request) -> dict[str, Any]:
+        edge = _get_edge(request)
         return {
-            "key": key,
-            "value": self.application.config.get(key),
-            "message": "Configuration set successfully.",
+            "status": "ok" if edge.is_started else "starting",
+            "order_stream_connected": edge.order_streamer.is_stream_connected,
+            "active_live_orders": sum(
+                1 for o in edge.order_manager.list_orders(active_only=True) if not o.is_paper
+            ),
+            "active_paper_orders": sum(
+                1 for o in edge.order_manager.list_orders(active_only=True) if o.is_paper
+            ),
         }
 
-    async def get_instrument_by_token(self, token: str):
-        instrument = self.application.broker_client.get_instrument_by_token(token)
-        if instrument is None:
-            raise HTTPException(status_code=404, detail=f"Instrument not found for token: {token}")
-        return instrument
+    # ------------------------------------------------------------------
+    # Instruments
+    # ------------------------------------------------------------------
 
-    async def get_instrument_by_symbol(self, exchange: str, symbol: str):
-        instrument = self.application.broker_client.get_instrument_by_symbol(exchange, symbol)
-        if instrument is None:
-            raise HTTPException(status_code=404, detail=f"Instrument not found for {exchange}:{symbol}")
-        return instrument
-
-    async def get_ltp(self, exchange: str, symbol: str):
-        try:
-            ltp = await self.application.broker_client.get_ltp(exchange, symbol)
-            return {"exchange": exchange.upper(), "symbol": symbol.upper(), "ltp": ltp}
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def get_orders(self):
-        try:
-            return await self.application.broker_client.get_order_book()
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def get_order(self, order_id: str):
-        try:
-            order = await self.application.broker_client.get_order(order_id)
-            if order is None:
-                raise HTTPException(status_code=404, detail=f"Order not found: {order_id}")
-            return order
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def place_order(self, body: PlaceOrderBody):
-        try:
-            req = CreateOrderRequest(
-                exchange=body.exchange,
-                symbol=body.symbol,
-                side=body.side,
-                quantity=body.quantity,
-                order_type=body.order_type,
-                product_type=body.product_type,
-                variety=body.variety,
-                time_in_force=body.time_in_force,
-                price=body.price,
-                trigger_price=body.trigger_price,
-                order_tag=body.order_tag,
-            )
-            order_id = await self.application.broker_client.place_order(req)
-            return {"order_id": order_id, "status": "SUBMITTED"}
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def modify_order(self, order_id: str, body: ModifyOrderBody):
-        try:
-            req = ModifyOrderRequest(
-                order_id=order_id,
-                exchange=body.exchange,
-                symbol=body.symbol,
-                variety=body.variety,
-                product_type=body.product_type,
-                time_in_force=body.time_in_force,
-                quantity=body.quantity,
-                price=body.price,
-                trigger_price=body.trigger_price,
-                order_type=body.order_type,
-            )
-            updated_id = await self.application.broker_client.modify_order(req)
-            return {"order_id": updated_id, "status": "MODIFIED"}
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def cancel_order(self, order_id: str, variety: OrderVariety = OrderVariety.NORMAL):
-        try:
-            cancelled_id = await self.application.broker_client.cancel_order(order_id, variety=variety)
-            return {"order_id": cancelled_id, "status": "CANCELLED"}
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-    async def register_candle_stream(self, body: RegisterCandleBody):
-        try:
-            reg_id = self.application.candle_streamer.register(
-                exchange=body.exchange,
-                symbol=body.symbol,
-                interval=body.interval,
-                buffer_size=body.buffer_size,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        stream_key = self.application.candle_streamer.stream_key_for(
-            body.exchange, body.symbol, body.interval
-        )
-        if body.poll_now:
-            await self.application.candle_streamer.trigger_poll(stream_key)
-
-        return {
-            "status": "REGISTERED",
-            "reg_id": reg_id,
-            "stream_key": stream_key,
-        }
-
-    async def list_candle_streams(self):
-        return self.application.candle_streamer.list_registrations()
-
-    async def unregister_candle_stream(self, reg_id: str):
-        removed = await self.application.candle_streamer.unregister(reg_id)
-        if not removed:
-            raise HTTPException(status_code=404, detail=f"Candle registration not found: {reg_id}")
-        return {
-            "status": "UNREGISTERED",
-            "reg_id": reg_id,
-        }
-
-    async def bus_publish(self, body: PublishEventBody):
-        self.application.msg_bus.publish(
-            topic=body.topic,
-            payload=body.payload,
-            key=body.key,
-            source=body.source,
-            meta=body.meta,
-        )
-        return {
-            "status": "PUBLISHED",
-            "topic": body.topic.value,
-            "key": body.key,
-        }
-
-    async def bus_stream(
-        self,
+    @api.get("/instruments/lookup")
+    async def lookup_instrument(
         request: Request,
-        topic: Topic = Topic.SYSTEM,
-        key: str | None = None,
-        policy: QueuePolicy = QueuePolicy.FIFO,
-    ):
-        bridge_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        exchange: str = Query(...),
+        symbol: str = Query(...),
+    ) -> dict[str, Any]:
+        edge = _get_edge(request)
+        inst = edge.broker_client.get_instrument_by_symbol(exchange.upper(), symbol.upper())
+        if inst is None:
+            raise HTTPException(status_code=404, detail=f"Instrument not found: {exchange}:{symbol}")
+        return {
+            "token": inst.token,
+            "symbol": inst.symbol,
+            "name": inst.name,
+            "exchange": inst.exchange,
+            "instrument_type": inst.instrument_type,
+            "lot_size": inst.lot_size,
+            "tick_size": inst.tick_size,
+            "expiry": inst.expiry,
+            "strike": inst.strike,
+        }
 
-        async def _on_event(event: Event[Any]) -> None:
-            await bridge_queue.put(
-                {
-                    "event_id": event.event_id,
-                    "topic": event.topic.value,
-                    "key": event.key,
-                    "source": event.source,
-                    "timestamp": event.timestamp.isoformat(),
-                    "payload": event.payload,
-                    "meta": event.meta,
-                }
+    @api.get("/instruments/search")
+    async def search_instruments(
+        request: Request,
+        exchange: str = Query(...),
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> list[dict[str, Any]]:
+        edge = _get_edge(request)
+        ex = exchange.upper()
+        query = q.upper()
+        matches = edge.broker_client.find_instruments(
+            lambda inst: inst.exchange == ex and (query in inst.symbol or query in inst.name)
+        )[:limit]
+        return [
+            {
+                "token": inst.token,
+                "symbol": inst.symbol,
+                "name": inst.name,
+                "exchange": inst.exchange,
+                "lot_size": inst.lot_size,
+                "tick_size": inst.tick_size,
+                "expiry": inst.expiry,
+                "strike": inst.strike,
+            }
+            for inst in matches
+        ]
+
+    # ------------------------------------------------------------------
+    # Candles & LTP
+    # ------------------------------------------------------------------
+
+    @api.get("/ltp")
+    async def get_ltp(
+        request: Request,
+        exchange: str = Query(...),
+        symbol: str = Query(...),
+    ) -> dict[str, Any]:
+        edge = _get_edge(request)
+        try:
+            ltp = await edge.broker_client.get_ltp(exchange.upper(), symbol.upper())
+            return {"exchange": exchange.upper(), "symbol": symbol.upper(), "ltp": ltp}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/candles")
+    async def get_candles(
+        request: Request,
+        exchange: str = Query(...),
+        symbol: str = Query(...),
+        interval: int = Query(..., gt=0),
+        start: str = Query(..., description="ISO timestamp in IST"),
+        end: str = Query(..., description="ISO timestamp in IST"),
+        include_incomplete: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
+        edge = _get_edge(request)
+        try:
+            start_dt = parse_iso_datetime(start, default_tz=IST)
+            end_dt = parse_iso_datetime(end, default_tz=IST)
+            candles = await edge.broker_client.get_candles(
+                exchange=exchange.upper(),
+                symbol=symbol.upper(),
+                interval=interval,
+                start=start_dt,
+                end=end_dt,
+                include_incomplete=include_incomplete,
             )
+            return [
+                {
+                    "timestamp": c.timestamp.isoformat(),
+                    "open": c.open,
+                    "high": c.high,
+                    "low": c.low,
+                    "close": c.close,
+                    "volume": c.volume,
+                }
+                for c in candles
+            ]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        sub = self.application.msg_bus.subscribe(
-            topic=topic,
-            handler=_on_event,
-            key=key,
-            queue_policy=policy,
-            name=f"sse:{topic.value}:{key or '*'}",
+    # ------------------------------------------------------------------
+    # Orders (OrderManager + Real-Time Event Stream)
+    # ------------------------------------------------------------------
+
+    @api.post("/orders")
+    async def place_order(request: Request, body: PlaceOrderBody) -> dict[str, Any]:
+        edge = _get_edge(request)
+        req = CreateOrderRequest(
+            exchange=body.exchange,
+            symbol=body.symbol,
+            side=body.side,
+            quantity=body.quantity,
+            order_type=body.order_type,
+            product_type=body.product_type,
+            variety=body.variety,
+            time_in_force=body.time_in_force,
+            price=body.price,
+            trigger_price=body.trigger_price,
+            order_tag=body.order_tag,
+            paper=body.paper,
+        )
+        try:
+            managed = await edge.order_manager.place_order(req, strategy_id=body.strategy_id)
+            return managed.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to place order")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @api.put("/orders/{order_id}")
+    async def modify_order(
+        request: Request,
+        order_id: str,
+        body: ModifyOrderBody,
+    ) -> dict[str, Any]:
+        edge = _get_edge(request)
+        req = ModifyOrderRequest(
+            order_id=order_id,
+            exchange=body.exchange,
+            symbol=body.symbol,
+            order_type=body.order_type,
+            product_type=body.product_type,
+            variety=body.variety,
+            time_in_force=body.time_in_force,
+            quantity=body.quantity,
+            price=body.price,
+            trigger_price=body.trigger_price,
+        )
+        try:
+            managed = await edge.order_manager.modify_order(req, strategy_id=body.strategy_id)
+            return managed.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to modify order %s", order_id)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @api.delete("/orders/{order_id}")
+    async def cancel_order(
+        request: Request,
+        order_id: str,
+        variety: OrderVariety = Query(default=OrderVariety.NORMAL),
+        strategy_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        edge = _get_edge(request)
+        try:
+            managed = await edge.order_manager.cancel_order(
+                order_id,
+                variety=variety,
+                strategy_id=strategy_id,
+            )
+            return managed.to_dict()
+        except Exception as exc:
+            logger.exception("Failed to cancel order %s", order_id)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @api.get("/orders")
+    async def list_orders(
+        request: Request,
+        strategy_id: str | None = Query(default=None),
+        active_only: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
+        edge = _get_edge(request)
+        orders = edge.order_manager.list_orders(
+            strategy_id=strategy_id,
+            active_only=active_only,
+        )
+        return [o.to_dict() for o in orders]
+
+    @api.post("/orders/reconcile")
+    async def reconcile_orders(request: Request) -> dict[str, Any]:
+        edge = _get_edge(request)
+        updated = await edge.order_manager.reconcile_now()
+        return {
+            "updated": updated,
+            "stream_connected": edge.order_streamer.is_stream_connected,
+        }
+
+    @api.get("/orders/stream")
+    async def stream_order_updates(
+        request: Request,
+        strategy_id: str | None = Query(default=None),
+    ) -> StreamingResponse:
+        """Chunked NDJSON stream of Topic.ORDER_UPDATE events for CLI monitoring."""
+        edge = _get_edge(request)
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
+
+        async def _on_event(event: Event) -> None:
+            record = {
+                "timestamp": datetime.now(IST).isoformat(),
+                "meta": event.meta,
+                "order": {
+                    "order_id": event.payload.order_id,
+                    "exchange": event.payload.exchange,
+                    "symbol": event.payload.symbol,
+                    "side": event.payload.side.value if event.payload.side else None,
+                    "quantity": event.payload.quantity,
+                    "filled_qty": event.payload.filled_qty,
+                    "unfilled_qty": event.payload.unfilled_qty,
+                    "avg_fill_price": event.payload.avg_fill_price,
+                    "status": event.payload.status.value,
+                    "is_paper": event.payload.is_paper,
+                },
+            }
+            line = json.dumps(record) + "\n"
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            queue.put_nowait(line)
+
+        sub = edge.order_manager.register_listener(
+            _on_event,
+            strategy_id=strategy_id,
+            policy=QueuePolicy.FIFO,
+            name="api_order_stream",
         )
 
-        async def _event_generator():
+        async def _generator() -> AsyncIterator[str]:
             try:
-                connected_meta = {
-                    "subscription_id": sub.id,
-                    "topic": topic.value,
-                    "key": key,
-                    "policy": policy.value,
-                }
-                yield f"event: connected\ndata: {json.dumps(connected_meta)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
-                        item = await asyncio.wait_for(bridge_queue.get(), timeout=5.0)
-                        yield f"data: {json.dumps(item, default=_json_default)}\n\n"
-                    except asyncio.TimeoutError:
-                        yield ": ping\n\n"
+                        chunk = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield chunk
+                    except TimeoutError:
+                        yield json.dumps({"heartbeat": datetime.now(IST).isoformat()}) + "\n"
             finally:
-                await self.application.msg_bus.unsubscribe(sub)
+                await edge.order_manager.unregister_listener(sub)
 
-        return StreamingResponse(
-            _event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        return StreamingResponse(_generator(), media_type="application/x-ndjson")
 
-    async def start(self):
-        config = uvicorn.Config(
-            self.app,
-            host=self.host,
-            port=self.port,
-            log_config=None,
-        )
-        self.server = uvicorn.Server(config)
-        self.task = asyncio.create_task(self.server.serve())
-        logger.info(f"API server started on {self.host}:{self.port}")
+    @api.get("/orders/{order_id}")
+    async def get_order(request: Request, order_id: str) -> dict[str, Any]:
+        edge = _get_edge(request)
+        managed = edge.order_manager.get_order(order_id)
+        if managed is None:
+            raise HTTPException(status_code=404, detail=f"Order not found: {order_id}")
+        return managed.to_dict()
 
-    async def stop(self):
-        if self.server is not None:
-            self.server.should_exit = True
 
-    async def wait(self):
-        if self.task is not None:
-            await self.task
+app = create_api_app()

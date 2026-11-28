@@ -1,88 +1,101 @@
-import asyncio
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from __future__ import annotations
+
+import logging
+import os
 
 from edge.angel_broker.angel_broker_client import AngelBrokerClient
-from edge.api_server import ApiServer
+from edge.core.interfaces import BrokerClient
 from edge.core.scheduler import Scheduler
-from edge.core.utils import get_next_aligned_time
-from edge.services.config_service import ConfigService
-from edge.services.logging_service import LoggingService
-from edge.services.in_memory_msg_bus import InMemoryMsgBus
 from edge.services.candle_streamer import CandleStreamer
+from edge.services.config_service import ConfigService
+from edge.services.in_memory_msg_bus import InMemoryMsgBus
+from edge.services.logging_service import setup_logging
+from edge.services.order_manager import OrderManager
+from edge.services.order_streamer import OrderStreamer
+
+logger = logging.getLogger("edge.app")
 
 
 class Application:
-    def __init__(self) -> None:
-        self.logging = LoggingService()
-        self.config = ConfigService()
-        self.logging.configure()
-        self.config.load()
+    """Top-level composition root wiring core services, broker client, and streamers."""
 
-        # In Application.__init__:
+    def __init__(
+        self,
+        *,
+        config_path: str = "config/app.toml",
+        env_path: str = "config/app.env",
+        broker_client: BrokerClient | None = None,
+    ) -> None:
+        self.config_service = ConfigService(config_path=config_path, env_path=env_path)
+        self.config = self.config_service.load()
+
+        log_cfg = self.config.get("logging", {})
+        setup_logging(
+            log_dir=log_cfg.get("dir", "logs"),
+            level=log_cfg.get("level", "INFO"),
+        )
+
         self.msg_bus = InMemoryMsgBus()
         self.scheduler = Scheduler()
-        self.broker_client = AngelBrokerClient(**self.config.get("angel_broker", {}))
+
+        if broker_client is not None:
+            self.broker_client = broker_client
+        else:
+            broker_cfg = self.config.get("broker", {})
+            self.broker_client = AngelBrokerClient(
+                api_key=os.getenv("ANGEL_API_KEY"),
+                client_code=os.getenv("ANGEL_CLIENT_CODE"),
+                password=os.getenv("ANGEL_PASSWORD") or os.getenv("ANGEL_PIN"),
+                totp_secret=os.getenv("ANGEL_TOTP_SECRET"),
+                cache_dir=broker_cfg.get("cache_dir", ".edge_cache"),
+                completion_buffer_sec=int(broker_cfg.get("completion_buffer_sec", 2)),
+            )
+
+        order_cfg = self.config.get("orders", {})
+        self.order_manager = OrderManager(
+            broker_client=self.broker_client,
+            msg_bus=self.msg_bus,
+        )
+        self.order_streamer = OrderStreamer(
+            broker_client=self.broker_client,
+            order_manager=self.order_manager,
+            scheduler=self.scheduler,
+            fallback_poll_sec=float(order_cfg.get("fallback_poll_sec", 3.0)),
+        )
         self.candle_streamer = CandleStreamer(
             broker_client=self.broker_client,
             msg_bus=self.msg_bus,
             scheduler=self.scheduler,
         )
-        self.api = ApiServer(self)
 
-    async def start(self) -> None:
-        # Initialize message bus
-        await self.msg_bus.initialize()
-        
-        # Await broker initialization (login + instrument load)
-        await self.broker_client.initialize()
+        self._started = False
 
+    @property
+    def is_started(self) -> bool:
+        return self._started
+
+    async def start(self, force_refresh_instruments: bool = False) -> None:
+        if self._started:
+            return
+
+        logger.info("Starting Edge application...")
+        await self.broker_client.initialize(force_refresh_instruments=force_refresh_instruments)
+        await self.msg_bus.start()
         await self.scheduler.start()
-        await self.api.start()
-
-        # 2. Test instrument lookup
-        nifty_inst = self.broker_client.get_instrument_by_token("99926000")
-        print("Instrument by Token (99926000):", nifty_inst)
-
-        # 3. Fetch candles (Note: NSE cash instruments use '-EQ' suffix in Angel)
-        candles = await self.broker_client.get_candles(
-            exchange="NSE",
-            symbol="RELIANCE-EQ",
-            interval=1,
-            start=datetime(2026, 10, 1, 9, 15, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
-            end=datetime(2026, 10, 1, 15, 30, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
-        )
-        print(f"Fetched {len(candles)} candles for RELIANCE-EQ on NSE")
-
-        # 4. Schedule periodic tasks
-        self.scheduler.schedule_every(
-            name="hello_world",
-            callback=self.hello_world,
-            interval=60,
-            first_run=get_next_aligned_time(0),
-        )
-
-    async def hello_world(self) -> None:
-        print("Hello World")
+        await self.order_streamer.start()
+        await self.candle_streamer.start()
+        self._started = True
+        logger.info("Edge application started successfully.")
 
     async def stop(self) -> None:
-        await self.api.stop()
-        await self.candle_streamer.stop_all()
+        if not self._started:
+            return
+
+        logger.info("Stopping Edge application...")
+        await self.candle_streamer.stop()
+        await self.order_streamer.stop()
         await self.scheduler.stop()
-        # Cleanly terminate broker session on shutdown
+        await self.msg_bus.stop()
         await self.broker_client.close()
-        await self.msg_bus.cleanup()
-
-    async def run(self) -> None:
-        try:
-            await self.start()
-            await self.api.wait()
-        finally:
-            await self.stop()
-
-    def main(self) -> None:
-        asyncio.run(self.run())
-
-
-if __name__ == "__main__":
-    Application().main()
+        self._started = False
+        logger.info("Edge application stopped cleanly.")

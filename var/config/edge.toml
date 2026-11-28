@@ -1,0 +1,10 @@
+[app]
+name = "EdgeApp"
+version = "8.0"
+
+[angel_broker]
+api_key = "TkFZR9do"
+client_code = "R50707108"
+pwd = "1405"
+totp_secret = "XHHCLLUIAECSV6G3VQ744KB5SY"
+min_login_retry_sec = 15
