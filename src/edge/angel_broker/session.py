@@ -35,6 +35,19 @@ class AngelSession:
             self._handle = await self._authenticate()
             return self._handle
 
+    async def get_ws_credentials(self) -> dict[str, str]:
+        """Ensures an active session and returns credentials required for SmartAPI WebSockets."""
+        await self.get_handle()
+        if not self.auth_token or not self.feed_token:
+            self.invalidate("Missing auth_token or feed_token")
+            await self.get_handle()
+        return {
+            "api_key": self.api_key,
+            "client_code": self.client_code,
+            "auth_token": self.auth_token or "",
+            "feed_token": self.feed_token or "",
+        }
+
     def invalidate(self, reason: str = "") -> None:
         """Clears the handle so the next call performs a fresh login."""
         logger.warning("Invalidating Angel session handle: %s", reason)

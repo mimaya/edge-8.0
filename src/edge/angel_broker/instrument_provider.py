@@ -197,6 +197,10 @@ class InstrumentProvider:
         expiry_str = str(raw.get("expiry", "")).strip()
         expiry_date = parse_date(expiry_str, "%d%b%Y") if expiry_str else None
 
+        # Angel One stores tick_size in paise (e.g., "5.000000" -> 0.05, "1.000000" -> 0.01)
+        tick_raw = parse_float(raw.get("tick_size"), default=5.0)
+        tick_size = round(tick_raw / 100.0, 6) if tick_raw > 0 else 0.05
+
         return Instrument(
             exchange=str(raw.get("exch_seg", "")).strip(),
             symbol=symbol,
@@ -207,6 +211,7 @@ class InstrumentProvider:
             expiry=expiry_date,
             strike=strike,
             lot_size=parse_int(raw.get("lotsize"), default=1),
+            tick_size=tick_size,
         )
 
     def _save_to_cache(self) -> None:

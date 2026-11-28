@@ -8,6 +8,8 @@ from edge.core.scheduler import Scheduler
 from edge.core.utils import get_next_aligned_time
 from edge.services.config_service import ConfigService
 from edge.services.logging_service import LoggingService
+from edge.services.in_memory_msg_bus import InMemoryMsgBus
+from edge.services.candle_streamer import CandleStreamer
 
 
 class Application:
@@ -17,12 +19,22 @@ class Application:
         self.logging.configure()
         self.config.load()
 
+        # In Application.__init__:
+        self.msg_bus = InMemoryMsgBus()
         self.scheduler = Scheduler()
         self.broker_client = AngelBrokerClient(**self.config.get("angel_broker", {}))
+        self.candle_streamer = CandleStreamer(
+            broker_client=self.broker_client,
+            msg_bus=self.msg_bus,
+            scheduler=self.scheduler,
+        )
         self.api = ApiServer(self)
 
     async def start(self) -> None:
-        # 1. Await broker initialization (login + instrument load)
+        # Initialize message bus
+        await self.msg_bus.initialize()
+        
+        # Await broker initialization (login + instrument load)
         await self.broker_client.initialize()
 
         await self.scheduler.start()
@@ -55,9 +67,11 @@ class Application:
 
     async def stop(self) -> None:
         await self.api.stop()
+        await self.candle_streamer.stop_all()
         await self.scheduler.stop()
         # Cleanly terminate broker session on shutdown
         await self.broker_client.close()
+        await self.msg_bus.cleanup()
 
     async def run(self) -> None:
         try:

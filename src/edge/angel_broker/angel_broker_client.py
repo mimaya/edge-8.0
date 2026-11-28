@@ -1,86 +1,124 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from datetime import datetime
+import os
 from typing import Any
 
 from edge.angel_broker.candle_provider import AngelCandleProvider
 from edge.angel_broker.instrument_provider import InstrumentProvider
+from edge.angel_broker.order_handler import AngelOrderHandler
+from edge.angel_broker.order_stream import AngelOrderStream
 from edge.angel_broker.session import AngelSession
-from edge.core.interfaces import BrokerClient
-from edge.core.models import Candle, Instrument
-
-logger = logging.getLogger("angel.broker_client")
+from edge.core.interfaces import BrokerClient, OrderUpdateProvider
+from edge.core.models import (
+    Candle,
+    CreateOrderRequest,
+    Instrument,
+    ModifyOrderRequest,
+    Order,
+    OrderVariety,
+)
 
 
 class AngelBrokerClient(BrokerClient):
-    """
-    Unified Angel One Broker Client.
-
-    Acts as the sole public gateway for your trading system:
-    - Encapsulates low-level AngelSession authentication and auto-recovery.
-    - Encapsulates InstrumentProvider for fast, in-memory O(1) scrip lookup.
-    - Encapsulates AngelCandleProvider for rate-paced historical candle fetching.
-    """
+    """Unified BrokerClient implementation for Angel One SmartAPI."""
 
     def __init__(
         self,
-        api_key: str,
-        client_code: str,
-        pwd: str,
-        totp_secret: str,
-        max_rate_per_sec: float = 2.8,  # Kept just below Angel's 3 req/sec candle limit
-        completion_buffer_sec: int = 5,
-        cache_dir: str = "var/data",
-        **kwargs: Any,
+        api_key: str | None = None,
+        client_code: str | None = None,
+        password: str | None = None,
+        totp_secret: str | None = None,
+        cache_dir: str = ".edge_cache",
+        completion_buffer_sec: int = 2,
     ) -> None:
-        # 1. Private session management (auto-authenticates and manages tokens)
+        super().__init__()
+        api_key = api_key or os.getenv("ANGEL_API_KEY", "")
+        client_code = client_code or os.getenv("ANGEL_CLIENT_CODE", "")
+        pwd = password or os.getenv("ANGEL_PASSWORD") or os.getenv("ANGEL_PIN", "")
+        totp_secret = totp_secret or os.getenv("ANGEL_TOTP_SECRET", "")
+
+        if not all([api_key, client_code, pwd, totp_secret]):
+            raise ValueError(
+                "Missing Angel credentials. Provide via constructor or "
+                "ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PASSWORD, ANGEL_TOTP_SECRET env vars."
+            )
+
         self._session = AngelSession(
             api_key=api_key,
             client_code=client_code,
             password=pwd,
             totp_secret=totp_secret,
         )
-
-        # 2. Instrument indexing (self-contained, no network credentials required)
         self._instrument_provider = InstrumentProvider(cache_dir=cache_dir)
-
-        # 3. Market data engine (passes matching parameter names)
         self._candle_provider = AngelCandleProvider(
             session=self._session,
             instrument_provider=self._instrument_provider,
-            max_rate_per_sec=max_rate_per_sec,
             completion_buffer_sec=completion_buffer_sec,
         )
-
-    # ------------------------------------------------------------------
-    # Lifecycle Management
-    # ------------------------------------------------------------------
+        self._order_handler = AngelOrderHandler(
+            session=self._session,
+            instrument_provider=self._instrument_provider,
+        )
+        self._order_stream = AngelOrderStream(
+            session=self._session,
+            instrument_provider=self._instrument_provider,
+        )
 
     async def initialize(self, force_refresh_instruments: bool = False) -> None:
-        """
-        Authenticates with SmartAPI and loads master instruments asynchronously.
-        Guarantees that subsequent calls have active tokens and indexed instruments ready.
-        """
-        logger.info("Initializing AngelBrokerClient...")
-
-        # 1. Warm up session handle
+        await self._instrument_provider.load(force_refresh=force_refresh_instruments)
         await self._session.get_handle()
 
-        # 2. Load and index instruments in background thread without freezing event loop
-        await self._instrument_provider.load_instruments_async(force_refresh=force_refresh_instruments)
-
-        logger.info("AngelBrokerClient ready.")
-
     async def close(self) -> None:
-        """Gracefully terminates upstream SmartAPI session and clears state."""
-        logger.info("Closing AngelBrokerClient...")
+        await self._order_stream.stop()
         await self._session.logout()
 
+    @property
+    def order_update_provider(self) -> OrderUpdateProvider:
+        return self._order_stream
+
     # ------------------------------------------------------------------
-    # Historical Candles & Market Data
+    # Orders
     # ------------------------------------------------------------------
+
+    async def place_order(self, request: CreateOrderRequest) -> str:
+        return await self._order_handler.place_order(request)
+
+    async def modify_order(self, request: ModifyOrderRequest) -> str:
+        return await self._order_handler.modify_order(request)
+
+    async def cancel_order(
+        self,
+        order_id: str,
+        variety: OrderVariety = OrderVariety.NORMAL,
+    ) -> str:
+        return await self._order_handler.cancel_order(order_id, variety=variety)
+
+    async def get_order_book(self) -> list[Order]:
+        return await self._order_handler.get_order_book()
+
+    async def get_order(self, order_id: str) -> Order | None:
+        return await self._order_handler.get_order(order_id)
+
+    async def get_trade_book(self) -> list[dict[str, Any]]:
+        return await self._order_handler.get_trade_book()
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        return await self._order_handler.get_positions()
+
+    async def get_holdings(self) -> list[dict[str, Any]]:
+        return await self._order_handler.get_holdings()
+
+    async def get_funds(self) -> dict[str, Any]:
+        return await self._order_handler.get_funds()
+
+    # ------------------------------------------------------------------
+    # Market Data & Candles
+    # ------------------------------------------------------------------
+
+    async def get_ltp(self, exchange: str, symbol: str) -> float:
+        return await self._candle_provider.get_ltp(exchange, symbol)
 
     async def get_candles(
         self,
@@ -92,64 +130,25 @@ class AngelBrokerClient(BrokerClient):
         include_incomplete: bool = False,
         now_time: datetime | None = None,
     ) -> list[Candle]:
-        """
-        Fetches historical candles within the query window.
-        Throttled strictly to prevent 429/rate-limit errors with exponential backoff on retries.
-        """
         return await self._candle_provider.get_candles(
             exchange=exchange,
             symbol=symbol,
-            interval=int(interval),
-            from_dt=start,
-            to_dt=end,
+            interval=interval,
+            start=start,
+            end=end,
             include_incomplete=include_incomplete,
             now_time=now_time,
         )
 
-    async def get_completed_candles(
-        self,
-        exchange: str,
-        symbol: str,
-        interval: int,
-        start: datetime,
-        end: datetime,
-        now_time: datetime | None = None,
-    ) -> list[Candle]:
-        """Fetches only finalized/completed candles based on current time and interval buffer."""
-        return await self._candle_provider.get_completed_candles(
-            exchange=exchange,
-            symbol=symbol,
-            interval=int(interval),
-            from_dt=start,
-            to_dt=end,
-            now_time=now_time,
-        )
-
     # ------------------------------------------------------------------
-    # Instrument Lookups (Synchronous O(1))
+    # Instruments
     # ------------------------------------------------------------------
 
     def get_instrument_by_token(self, token: str) -> Instrument | None:
         return self._instrument_provider.get_by_token(token)
 
-    def get_by_symbol(self, exchange: str, symbol: str) -> Instrument | None:
-        return self._instrument_provider.get_by_exchange_symbol(exchange, symbol)
-
     def get_instrument_by_symbol(self, exchange: str, symbol: str) -> Instrument | None:
         return self._instrument_provider.get_by_exchange_symbol(exchange, symbol)
 
-    def get_options_by_contract(
-        self, exchange: str, name: str, option_type: str, strike: int
-    ) -> list[Instrument]:
-        return self._instrument_provider.get_options_by_contract(
-            exchange=exchange,
-            name=name,
-            option_type=option_type,
-            strike=strike,
-        )
-
     def find_instruments(self, filter_func: Callable[[Instrument], bool]) -> list[Instrument]:
-        return self._instrument_provider.find_instruments(filter_func)
-
-    def find_instrument(self, filter_func: Callable[[Instrument], bool]) -> Instrument | None:
-        return self._instrument_provider.find_instrument(filter_func)
+        return self._instrument_provider.find(filter_func)
