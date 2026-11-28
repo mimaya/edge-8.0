@@ -11,6 +11,8 @@ from edge.core.models import (
     ModifyOrderRequest,
     Order,
     OrderVariety,
+    Tick,
+    TickMode,
 )
 
 
@@ -45,6 +47,48 @@ class OrderUpdateProvider:
         raise NotImplementedError("stop() must be implemented by subclasses.")
 
 
+TickCallback = Callable[[Tick], Awaitable[None]]
+
+
+class TickProvider:
+    """Broker-agnostic real-time market tick feed contract."""
+
+    @property
+    def is_connected(self) -> bool:
+        return False
+
+    def set_handlers(
+        self,
+        *,
+        on_tick: TickCallback | None = None,
+        on_reconnect: ReconnectCallback | None = None,
+    ) -> None:
+        raise NotImplementedError("set_handlers() must be implemented by subclasses.")
+
+    async def start(self) -> None:
+        raise NotImplementedError("start() must be implemented by subclasses.")
+
+    async def stop(self) -> None:
+        raise NotImplementedError("stop() must be implemented by subclasses.")
+
+    async def subscribe(
+        self,
+        exchange: str,
+        symbol: str,
+        *,
+        mode: TickMode = TickMode.QUOTE,
+    ) -> None:
+        raise NotImplementedError("subscribe() must be implemented by subclasses.")
+
+    async def unsubscribe(
+        self,
+        exchange: str,
+        symbol: str,
+        *,
+        mode: TickMode = TickMode.QUOTE,
+    ) -> None:
+        raise NotImplementedError("unsubscribe() must be implemented by subclasses.")
+
 class BrokerClient:
     def __init__(self) -> None:
         ...
@@ -61,6 +105,12 @@ class BrokerClient:
     def order_update_provider(self) -> OrderUpdateProvider:
         """Returns the broker's real-time order update provider."""
         raise NotImplementedError("order_update_provider must be implemented by subclasses.")
+
+    @property
+    def tick_provider(self) -> TickProvider:
+        """Returns the broker's real-time market tick provider."""
+        raise NotImplementedError("tick_provider must be implemented by subclasses.")
+
 
     async def place_order(self, request: CreateOrderRequest) -> str:
         """Submits a new order and returns the broker order_id."""
@@ -110,3 +160,7 @@ class BrokerClient:
     def find_instruments(self, filter_func: Callable[[Instrument], bool]) -> list[Instrument]:
         """Filters all instruments matching the predicate."""
         raise NotImplementedError("find_instruments() must be implemented by subclasses.")
+    
+    async def get_positions(self) -> list[Position]:
+        """Fetches live open/day positions from the broker."""
+        return []    

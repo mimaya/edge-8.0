@@ -4,7 +4,7 @@ import logging
 
 from edge.core.interfaces import BrokerClient, OrderUpdateProvider
 from edge.core.models import Order
-from edge.core.scheduler import ScheduledJob, Scheduler
+from edge.core.scheduler import Scheduler
 from edge.services.order_manager import OrderManager
 
 logger = logging.getLogger("edge.order_streamer")
@@ -30,7 +30,7 @@ class OrderStreamer:
         self._order_manager = order_manager
         self._scheduler = scheduler
         self._fallback_poll_sec = max(1.0, float(fallback_poll_sec))
-        self._poll_job: ScheduledJob | None = None
+        self._job_scheduled = False
         self._running = False
 
     @property
@@ -50,12 +50,12 @@ class OrderStreamer:
         await self._order_manager.reconcile_now()
 
         if self._scheduler is not None:
-            self._poll_job = self._scheduler.every(
-                self._fallback_poll_sec,
-                self._fallback_poll,
+            self._scheduler.schedule_every(
                 name=self.RECONCILE_JOB_NAME,
-                run_immediately=False,
+                callback=self._fallback_poll,
+                interval=self._fallback_poll_sec,
             )
+            self._job_scheduled = True
 
         logger.info("OrderStreamer started.")
 
@@ -64,12 +64,21 @@ class OrderStreamer:
             return
         self._running = False
 
-        if self._poll_job is not None:
-            self._poll_job.cancel()
-            self._poll_job = None
+        if self._job_scheduled and self._scheduler is not None:
+            self._cancel_scheduler_job(self.RECONCILE_JOB_NAME)
+            self._job_scheduled = False
 
         await self._provider.stop()
         logger.info("OrderStreamer stopped.")
+
+    def _cancel_scheduler_job(self, job_name: str) -> None:
+        if self._scheduler is None:
+            return
+        for method_name in ("cancel_job", "remove_job", "unschedule", "cancel"):
+            cancel_fn = getattr(self._scheduler, method_name, None)
+            if callable(cancel_fn):
+                cancel_fn(job_name)
+                return
 
     async def _handle_stream_update(self, order: Order) -> None:
         await self._order_manager.on_broker_order_update(order, source="stream")
@@ -79,6 +88,6 @@ class OrderStreamer:
         await self._order_manager.reconcile_now()
 
     async def _fallback_poll(self) -> None:
-        if not self._order_manager.has_active_live_orders():
+        if not self._running or not self._order_manager.has_active_live_orders():
             return
         await self._order_manager.reconcile_now()

@@ -20,9 +20,10 @@ from edge.core.models import (
     OrderType,
     OrderVariety,
     ProductType,
+    TickMode,
     TimeInForce,
 )
-from edge.core.msg_bus import Event, QueuePolicy, Topic
+from edge.core.msg_bus import Event, QueuePolicy
 from edge.core.utils import IST, parse_iso_datetime
 
 logger = logging.getLogger("edge.api")
@@ -68,6 +69,11 @@ class CandleSubscribeBody(BaseModel):
     interval: int = Field(..., gt=0, description="Candle timeframe in minutes (e.g. 1, 5, 15)")
 
 
+class TickSubscriptionBody(BaseModel):
+    exchange: str = Field(..., examples=["NSE", "NFO"])
+    symbol: str = Field(..., examples=["Nifty 50", "RELIANCE-EQ"])
+    mode: TickMode = TickMode.QUOTE
+
 # ----------------------------------------------------------------------
 # Application Lifespan & Factory
 # ----------------------------------------------------------------------
@@ -110,14 +116,20 @@ def _register_routes(api: FastAPI) -> None:
         return {
             "status": "ok" if edge.is_started else "starting",
             "order_stream_connected": edge.order_streamer.is_stream_connected,
+            "tick_stream_connected": edge.tick_streamer.is_stream_connected,
             "active_live_orders": sum(
                 1 for o in edge.order_manager.list_orders(active_only=True) if not o.is_paper
             ),
             "active_paper_orders": sum(
                 1 for o in edge.order_manager.list_orders(active_only=True) if o.is_paper
             ),
+            "open_live_positions": len(
+                edge.position_manager.list_positions(is_paper=False, include_flat=False)
+            ),
+            "open_paper_positions": len(
+                edge.position_manager.list_positions(is_paper=True, include_flat=False)
+            ),
         }
-
     # ------------------------------------------------------------------
     # Instruments
     # ------------------------------------------------------------------
@@ -387,5 +399,138 @@ def _register_routes(api: FastAPI) -> None:
             raise HTTPException(status_code=404, detail=f"Order not found: {order_id}")
         return managed.to_dict()
 
+    # ------------------------------------------------------------------
+    # Positions & P&L (PositionManager)
+    # ------------------------------------------------------------------
 
+    @api.get("/positions")
+    async def list_positions(
+        request: Request,
+        strategy_id: str | None = Query(default=None),
+        paper: bool | None = Query(default=None),
+        include_flat: bool = Query(default=False),
+        with_ltp: bool = Query(default=True),
+    ) -> list[dict[str, Any]]:
+        edge = _get_edge(request)
+        return await edge.position_manager.valuate_positions(
+            strategy_id=strategy_id,
+            is_paper=paper,
+            include_flat=include_flat,
+            fetch_ltp=with_ltp,
+        )
+
+    @api.post("/positions/sync")
+    async def sync_positions(request: Request) -> dict[str, Any]:
+        edge = _get_edge(request)
+        try:
+            synced = await edge.position_manager.sync_live_positions()
+            return {"synced": synced}
+        except Exception as exc:
+            logger.exception("Failed to sync broker positions")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+    # ------------------------------------------------------------------
+    # Real-Time Ticks (TickStreamer)
+    # ------------------------------------------------------------------
+
+    @api.post("/ticks/subscribe")
+    async def subscribe_ticks(request: Request, body: TickSubscriptionBody) -> dict[str, Any]:
+        edge = _get_edge(request)
+        try:
+            ref_count = await edge.tick_streamer.subscribe(
+                body.exchange,
+                body.symbol,
+                mode=body.mode,
+            )
+            return {
+                "exchange": body.exchange.upper(),
+                "symbol": body.symbol.upper(),
+                "mode": body.mode.value,
+                "ref_count": ref_count,
+                "stream_connected": edge.tick_streamer.is_stream_connected,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to subscribe ticks for %s:%s", body.exchange, body.symbol)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        
+
+    @api.post("/ticks/unsubscribe")
+    async def unsubscribe_ticks(
+        request: Request,
+        exchange: str = Query(...),
+        symbol: str = Query(...),
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        edge = _get_edge(request)
+        remaining = await edge.tick_streamer.unsubscribe(exchange, symbol, force=force)
+        return {
+            "exchange": exchange.upper(),
+            "symbol": symbol.upper(),
+            "ref_count": remaining,
+        }
+
+    @api.get("/ticks/status")
+    async def tick_status(request: Request) -> dict[str, Any]:
+        edge = _get_edge(request)
+        return edge.tick_streamer.status()
+
+    @api.get("/ticks/stream")
+    async def stream_ticks(
+        request: Request,
+        exchange: str | None = Query(default=None),
+        symbol: str | None = Query(default=None),
+        mode: TickMode = Query(default=TickMode.QUOTE),
+    ) -> StreamingResponse:
+        """
+        Chunked NDJSON stream of live Topic.TICK events.
+        Automatically subscribes/unsubscribes when exchange & symbol are provided.
+        """
+        edge = _get_edge(request)
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+        auto_subscribed = False
+
+        if exchange and symbol:
+            try:
+                await edge.tick_streamer.subscribe(exchange, symbol, mode=mode)
+                auto_subscribed = True
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        async def _on_tick(event: Event) -> None:
+            line = json.dumps(edge.tick_streamer.serialize_tick(event.payload)) + "\n"
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            queue.put_nowait(line)
+
+        sub = edge.tick_streamer.register_listener(
+            _on_tick,
+            exchange=exchange,
+            symbol=symbol,
+            policy=QueuePolicy.LATEST_BY_KEY,
+            name="api_tick_stream",
+        )
+
+        async def _generator() -> AsyncIterator[str]:
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield chunk
+                    except TimeoutError:
+                        yield json.dumps({"heartbeat": datetime.now(IST).isoformat()}) + "\n"
+            finally:
+                await edge.tick_streamer.unregister_listener(sub)
+                if auto_subscribed and exchange and symbol:
+                    await edge.tick_streamer.unsubscribe(exchange, symbol)
+
+        return StreamingResponse(_generator(), media_type="application/x-ndjson")
+    
 app = create_api_app()

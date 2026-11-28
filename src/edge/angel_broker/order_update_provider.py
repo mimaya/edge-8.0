@@ -77,7 +77,7 @@ _STATUS_CODE_MAP: dict[str, OrderStatus] = {
 }
 
 
-class AngelOrderStream(OrderUpdateProvider):
+class AngelOrderUpdateProvider(OrderUpdateProvider):
     """
     Pure-asyncio WebSocket implementation of OrderUpdateProvider for Angel One
     SmartAPI (wss://tns.angelone.in/smart-order-update).
@@ -440,5 +440,5 @@ class AngelOrderStream(OrderUpdateProvider):
 
     @staticmethod
     def _to_positive_float(value: Any) -> float | None:
-        val = AngelOrderStream._to_optional_float(value)
+        val = AngelOrderUpdateProvider._to_optional_float(value)
         return val if (val is not None and val > 0) else None

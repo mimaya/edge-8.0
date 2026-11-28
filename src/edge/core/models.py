@@ -35,7 +35,6 @@ class OrderVariety(str, Enum):
     STOPLOSS = "STOPLOSS"
     ROBO = "ROBO"
 
-
 class OrderStatus(str, Enum):
     UNKNOWN = "UNKNOWN"
     SUCCESS = "SUCCESS"
@@ -152,3 +151,73 @@ class Candle:
     low: float
     close: float
     volume: float = 0.0
+
+
+"""
+Position classes
+"""
+
+
+@dataclass(slots=True)
+class Position:
+    strategy_id: str
+    exchange: str
+    symbol: str
+    is_paper: bool = False
+    product_type: ProductType = ProductType.INTRADAY
+    net_qty: float = 0.0
+    avg_price: float = 0.0
+    buy_qty: float = 0.0
+    buy_value: float = 0.0
+    sell_qty: float = 0.0
+    sell_value: float = 0.0
+    realized_pnl: float = 0.0
+    updated_at: datetime | None = None
+
+
+@dataclass(slots=True)
+class PositionValuation:
+    position: Position
+    ltp: float | None = None
+    unrealized_pnl: float = 0.0
+    total_pnl: float = 0.0
+    
+
+"""
+Market tick classes
+"""
+
+
+class TickMode(str, Enum):
+    LTP = "LTP"
+    QUOTE = "QUOTE"
+    SNAP_QUOTE = "SNAP_QUOTE"
+
+    @property
+    def ws_mode(self) -> int:
+        return {
+            TickMode.LTP: 1,
+            TickMode.QUOTE: 2,
+            TickMode.SNAP_QUOTE: 3,
+        }[self]
+
+
+@dataclass(slots=True)
+class Tick:
+    exchange: str
+    symbol: str
+    token: str
+    ltp: float
+    mode: str = "QUOTE"
+    timestamp: datetime | None = None
+    timestamp_ms: int = 0
+    last_traded_qty: float = 0.0
+    avg_traded_price: float = 0.0
+    volume: float = 0.0
+    open: float = 0.0
+    high: float = 0.0
+    low: float = 0.0
+    close: float = 0.0
+    oi: float = 0.0
+    bid_price: float = 0.0
+    ask_price: float = 0.0

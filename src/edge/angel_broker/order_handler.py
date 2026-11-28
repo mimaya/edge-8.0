@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
+from edge.angel_broker.candle_provider import RequestPacer
 from edge.angel_broker.instrument_provider import InstrumentProvider
 from edge.angel_broker.session import AngelSession
 from edge.core.models import (
@@ -33,6 +34,7 @@ class AngelOrderHandler:
 
     MAX_ORDER_TAG_LEN = 19
     AUTH_FAILURE_CODES = {"AG8001", "AG8002", "AG8003", "AB1010", "AB1011", "AB8050", "AB8051"}
+    RATE_LIMIT_CODES = {"AB1004", "AG8003"}
 
     STATUS_MAP: dict[str, OrderStatus] = {
         "COMPLETE": OrderStatus.COMPLETE,
@@ -48,29 +50,63 @@ class AngelOrderHandler:
         self,
         session: AngelSession,
         instrument_provider: InstrumentProvider,
+        max_rate_per_sec: float = 2.0,
+        max_retries: int = 4,
     ) -> None:
         self.session = session
         self.instrument_provider = instrument_provider
+        self.pacer = RequestPacer(requests_per_second=max_rate_per_sec)
+        self.max_retries = max(1, int(max_retries))
 
     # ------------------------------------------------------------------
-    # Core Network Dispatcher (Handles Threading & Auto-Relogin)
+    # Core Network Dispatcher (Pacing, Rate-Limit Backoff & Auto-Relogin)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return (
+            "exceeding access rate" in msg
+            or "access denied" in msg
+            or "too many requests" in msg
+            or "429" in msg
+        )
 
     async def _execute_request(self, op_name: str, api_func: Callable[[Any], Any]) -> dict[str, Any]:
         """
-        Executes a synchronous SmartAPI SDK function in a separate thread.
-        Automatically catches token expiration and re-authenticates once.
+        Executes a synchronous SmartAPI SDK function in a separate thread with
+        global pacing, gateway 429 rate-limit backoff, and automatic token refresh.
         """
-        for attempt in range(2):
+        backoff = 1.5
+        auth_retried = False
+
+        for attempt in range(1, self.max_retries + 1):
+            await self.pacer.wait()
             handle = await self.session.get_handle()
+
             try:
                 response = await asyncio.to_thread(api_func, handle)
             except Exception as exc:
+                if self._is_rate_limit_error(exc) and attempt < self.max_retries:
+                    logger.warning(
+                        "Angel gateway rate-limit hit during %s (attempt %d/%d). Backing off %.2fs...",
+                        op_name,
+                        attempt,
+                        self.max_retries,
+                        backoff,
+                    )
+                    self.pacer.delay_next(backoff)
+                    await asyncio.sleep(backoff)
+                    backoff *= 2.0
+                    continue
+
                 exc_str = str(exc).upper()
-                if any(code in exc_str for code in self.AUTH_FAILURE_CODES) and attempt == 0:
+                if any(code in exc_str for code in self.AUTH_FAILURE_CODES) and not auth_retried:
+                    auth_retried = True
                     logger.warning("Auth token expired during %s (%s). Re-authenticating...", op_name, exc)
                     self.session.invalidate("Token expired during API call")
                     continue
+
                 raise
 
             if response is None:
@@ -80,8 +116,30 @@ class AngelOrderHandler:
                 error_code = str(response.get("errorcode") or response.get("errorCode") or "").upper()
                 message = str(response.get("message") or response.get("errorMessage") or "").upper()
 
-                if error_code in self.AUTH_FAILURE_CODES or "INVALID TOKEN" in message or "SESSION EXPIRED" in message:
-                    if attempt == 0:
+                if (
+                    error_code in self.RATE_LIMIT_CODES
+                    or "RATE" in message
+                    or "LIMIT" in message
+                ) and attempt < self.max_retries:
+                    logger.warning(
+                        "SmartAPI rate-limit payload during %s (attempt %d/%d). Backing off %.2fs...",
+                        op_name,
+                        attempt,
+                        self.max_retries,
+                        backoff,
+                    )
+                    self.pacer.delay_next(backoff)
+                    await asyncio.sleep(backoff)
+                    backoff *= 2.0
+                    continue
+
+                if (
+                    error_code in self.AUTH_FAILURE_CODES
+                    or "INVALID TOKEN" in message
+                    or "SESSION EXPIRED" in message
+                ):
+                    if not auth_retried:
+                        auth_retried = True
                         logger.warning("Session expired in %s response payload. Re-authenticating...", op_name)
                         self.session.invalidate("Token expired in response check")
                         continue
@@ -96,7 +154,7 @@ class AngelOrderHandler:
 
             return {"data": response}
 
-        raise RuntimeError(f"Failed to execute {op_name} after auth re-attempt.")
+        raise RuntimeError(f"Failed to execute {op_name} after {self.max_retries} attempts.")
 
     # ------------------------------------------------------------------
     # Data Sanitation & Normalization Helpers
@@ -125,7 +183,7 @@ class AngelOrderHandler:
         step = Decimal(str(tick_size or 0.05)).normalize()
         decimals = max(2, -step.as_tuple().exponent)
         return f"{price:.{decimals}f}"
-    
+
     @classmethod
     def _sanitize_tag(cls, tag: str) -> str:
         """Clamps order tags to 19 characters and strips unsupported characters."""
@@ -155,7 +213,6 @@ class AngelOrderHandler:
         normalized_price = self._normalize_tick(request.price, tick_size)
         normalized_trigger = self._normalize_tick(request.trigger_price, tick_size)
 
-        # In place_order:
         payload: dict[str, Any] = {
             "variety": request.variety.value,
             "tradingsymbol": instrument.symbol,
@@ -171,7 +228,7 @@ class AngelOrderHandler:
 
         if normalized_trigger is not None:
             payload["triggerprice"] = self._format_price(normalized_trigger, tick_size)
-            
+
         if request.order_tag:
             payload["ordertag"] = self._sanitize_tag(request.order_tag)
 
@@ -197,11 +254,12 @@ class AngelOrderHandler:
         if instrument is None:
             raise ValueError(f"Instrument not found for {request.exchange}:{request.symbol}")
 
-        # SmartAPI requires ordertype, quantity, and price on modifyOrder;
+        # SmartAPI requires ordertype, producttype, quantity, and price on modifyOrder;
         # backfill any omitted fields from the current order in the order book.
         existing: Order | None = None
         if (
             request.order_type is None
+            or request.product_type is None
             or request.quantity is None
             or request.price is None
         ):
@@ -210,6 +268,17 @@ class AngelOrderHandler:
         resolved_order_type = request.order_type or (existing.order_type if existing else None)
         if resolved_order_type is None:
             raise ValueError(f"order_type is required to modify order {request.order_id}")
+
+        resolved_product_type = (
+            request.product_type
+            or (existing.product_type if existing else None)
+            or ProductType.INTRADAY
+        )
+        resolved_tif = (
+            request.time_in_force
+            or (existing.time_in_force if existing else None)
+            or TimeInForce.DAY
+        )
 
         resolved_qty = request.quantity if request.quantity is not None else (existing.quantity if existing else None)
         if resolved_qty is None:
@@ -226,7 +295,6 @@ class AngelOrderHandler:
         normalized_price = self._normalize_tick(raw_price, tick_size)
         normalized_trigger = self._normalize_tick(raw_trigger, tick_size)
 
-        # In modify_order:
         payload: dict[str, Any] = {
             "variety": request.variety.value,
             "orderid": str(request.order_id),
@@ -234,15 +302,15 @@ class AngelOrderHandler:
             "symboltoken": str(instrument.token),
             "exchange": request.exchange.upper(),
             "ordertype": resolved_order_type.value,
-            "producttype": request.product_type.value,
-            "duration": request.time_in_force.value,
+            "producttype": resolved_product_type.value,
+            "duration": resolved_tif.value,
             "quantity": str(int(resolved_qty)),
             "price": self._format_price(normalized_price, tick_size),
         }
 
         if normalized_trigger is not None and normalized_trigger > 0:
             payload["triggerprice"] = self._format_price(normalized_trigger, tick_size)
-        
+
         response = await self._execute_request(
             op_name="modify_order",
             api_func=lambda client: client.modifyOrder(payload),
@@ -254,15 +322,20 @@ class AngelOrderHandler:
 
     async def cancel_order(self, order_id: str, variety: OrderVariety = OrderVariety.NORMAL) -> str:
         """Cancels an open or trigger-pending order."""
+        safe_variety = (
+            variety
+            if variety in {OrderVariety.NORMAL, OrderVariety.STOPLOSS, OrderVariety.ROBO}
+            else OrderVariety.NORMAL
+        )
         response = await self._execute_request(
             op_name="cancel_order",
-            api_func=lambda client: client.cancelOrder(str(order_id), variety.value),
+            api_func=lambda client: client.cancelOrder(str(order_id), safe_variety.value),
         )
 
         cancelled_id = self._extract_order_id(response) or str(order_id)
-        logger.info("Order cancelled: ID=%s (variety=%s)", cancelled_id, variety.value)
+        logger.info("Order cancelled: ID=%s (variety=%s)", cancelled_id, safe_variety.value)
         return cancelled_id
-
+    
     # ------------------------------------------------------------------
     # Order Book & Quote Queries
     # ------------------------------------------------------------------

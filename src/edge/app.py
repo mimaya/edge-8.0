@@ -3,15 +3,19 @@ from __future__ import annotations
 import logging
 import os
 
+from dotenv import load_dotenv
+
 from edge.angel_broker.angel_broker_client import AngelBrokerClient
 from edge.core.interfaces import BrokerClient
 from edge.core.scheduler import Scheduler
 from edge.services.candle_streamer import CandleStreamer
 from edge.services.config_service import ConfigService
 from edge.services.in_memory_msg_bus import InMemoryMsgBus
-from edge.services.logging_service import setup_logging
+from edge.services.logging_service import LoggingService
 from edge.services.order_manager import OrderManager
 from edge.services.order_streamer import OrderStreamer
+from edge.services.position_manager import PositionManager
+from edge.services.tick_streamer import TickStreamer
 
 logger = logging.getLogger("edge.app")
 
@@ -22,18 +26,19 @@ class Application:
     def __init__(
         self,
         *,
-        config_path: str = "config/app.toml",
+        config_path: str = "var/config/edge.toml",
         env_path: str = "config/app.env",
         broker_client: BrokerClient | None = None,
     ) -> None:
-        self.config_service = ConfigService(config_path=config_path, env_path=env_path)
-        self.config = self.config_service.load()
+        if os.path.exists(env_path):
+            load_dotenv(env_path)
 
-        log_cfg = self.config.get("logging", {})
-        setup_logging(
-            log_dir=log_cfg.get("dir", "logs"),
-            level=log_cfg.get("level", "INFO"),
-        )
+        self.config_service = ConfigService()
+        self.config_service.load(config_path)
+
+        log_settings = self.config_service.get("logging", {})
+        self.logging_service = LoggingService(log_settings)
+        self.logging_service.configure()
 
         self.msg_bus = InMemoryMsgBus()
         self.scheduler = Scheduler()
@@ -41,18 +46,22 @@ class Application:
         if broker_client is not None:
             self.broker_client = broker_client
         else:
-            broker_cfg = self.config.get("broker", {})
             self.broker_client = AngelBrokerClient(
                 api_key=os.getenv("ANGEL_API_KEY"),
                 client_code=os.getenv("ANGEL_CLIENT_CODE"),
                 password=os.getenv("ANGEL_PASSWORD") or os.getenv("ANGEL_PIN"),
                 totp_secret=os.getenv("ANGEL_TOTP_SECRET"),
-                cache_dir=broker_cfg.get("cache_dir", ".edge_cache"),
-                completion_buffer_sec=int(broker_cfg.get("completion_buffer_sec", 2)),
+                cache_dir=self.config_service.get("broker.cache_dir", "var/data"),
+                completion_buffer_sec=int(
+                    self.config_service.get("broker.completion_buffer_sec", 2)
+                ),
             )
 
-        order_cfg = self.config.get("orders", {})
         self.order_manager = OrderManager(
+            broker_client=self.broker_client,
+            msg_bus=self.msg_bus,
+        )
+        self.position_manager = PositionManager(
             broker_client=self.broker_client,
             msg_bus=self.msg_bus,
         )
@@ -60,7 +69,13 @@ class Application:
             broker_client=self.broker_client,
             order_manager=self.order_manager,
             scheduler=self.scheduler,
-            fallback_poll_sec=float(order_cfg.get("fallback_poll_sec", 3.0)),
+            fallback_poll_sec=float(
+                self.config_service.get("orders.fallback_poll_sec", 3.0)
+            ),
+        )
+        self.tick_streamer = TickStreamer(
+            broker_client=self.broker_client,
+            msg_bus=self.msg_bus,
         )
         self.candle_streamer = CandleStreamer(
             broker_client=self.broker_client,
@@ -80,10 +95,11 @@ class Application:
 
         logger.info("Starting Edge application...")
         await self.broker_client.initialize(force_refresh_instruments=force_refresh_instruments)
-        await self.msg_bus.start()
+        await self.msg_bus.initialize()
+        await self.position_manager.start()
         await self.scheduler.start()
         await self.order_streamer.start()
-        await self.candle_streamer.start()
+        await self.tick_streamer.start()
         self._started = True
         logger.info("Edge application started successfully.")
 
@@ -92,10 +108,12 @@ class Application:
             return
 
         logger.info("Stopping Edge application...")
-        await self.candle_streamer.stop()
+        await self.candle_streamer.stop_all()
+        await self.tick_streamer.stop()
         await self.order_streamer.stop()
         await self.scheduler.stop()
-        await self.msg_bus.stop()
+        await self.position_manager.stop()
+        await self.msg_bus.cleanup()
         await self.broker_client.close()
         self._started = False
         logger.info("Edge application stopped cleanly.")

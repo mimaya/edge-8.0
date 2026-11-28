@@ -27,6 +27,12 @@ TERMINAL_ORDER_STATUSES = {
     OrderStatus.REJECTED,
 }
 
+VALID_ORDER_VARIETIES = {
+    OrderVariety.NORMAL,
+    OrderVariety.STOPLOSS,
+    OrderVariety.ROBO,
+}
+
 
 @dataclass
 class ManagedOrder:
@@ -97,8 +103,8 @@ class OrderManager:
             name=name or f"order_listener:{strategy_id or '*'}",
         )
 
-    async def unregister_listener(self, subscription: Subscription) -> bool:
-        return await self._msg_bus.unsubscribe(subscription)
+    async def unregister_listener(self, subscription: Subscription) -> None:
+        await self._msg_bus.unsubscribe(subscription)
 
     # ------------------------------------------------------------------
     # Place / Modify / Cancel Wrappers
@@ -183,7 +189,7 @@ class OrderManager:
         async with self._lock:
             self._orders[order_id] = managed
 
-        await self._emit_order_event(managed, event_kind="SUBMITTED")
+        self._emit_order_event(managed, event_kind="SUBMITTED")
         logger.info(
             "Order placed | strategy=%s order_id=%s %s %s:%s qty=%d",
             strategy_id,
@@ -227,6 +233,8 @@ class OrderManager:
                     trigger_price=request.trigger_price,
                     updated_at=ts,
                 )
+                if order_obj.variety not in VALID_ORDER_VARIETIES:
+                    order_obj.variety = request.variety if request.variety in VALID_ORDER_VARIETIES else OrderVariety.NORMAL
                 managed = ManagedOrder(
                     order_id=order_id,
                     strategy_id=owner_id,
@@ -252,7 +260,7 @@ class OrderManager:
                 managed.order.updated_at = ts
                 managed.updated_at = ts
 
-        await self._emit_order_event(managed, event_kind="MODIFIED")
+        self._emit_order_event(managed, event_kind="MODIFIED")
         logger.info("Order modified | strategy=%s order_id=%s", owner_id, order_id)
         return managed
 
@@ -269,9 +277,9 @@ class OrderManager:
         if managed is not None and managed.is_paper:
             return await self._cancel_paper_order(managed)
 
-        resolved_variety = (
-            managed.order.variety if (managed and managed.order.variety) else variety
-        )
+        raw_variety = managed.order.variety if (managed and managed.order.variety) else variety
+        resolved_variety = raw_variety if raw_variety in VALID_ORDER_VARIETIES else OrderVariety.NORMAL
+
         await self._broker.cancel_order(order_id, variety=resolved_variety)
         ts = now(IST)
 
@@ -306,7 +314,7 @@ class OrderManager:
             pending_events = self._collect_state_transitions_locked(managed)
 
         for kind, extra in pending_events:
-            await self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
+            self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
 
         logger.info("Order cancelled | strategy=%s order_id=%s", owner_id, order_id)
         return managed
@@ -330,6 +338,8 @@ class OrderManager:
             managed = self._orders.get(incoming.order_id)
             if managed is None:
                 inferred_strategy = (incoming.order_tag or "external").strip() or "external"
+                if incoming.variety not in VALID_ORDER_VARIETIES:
+                    incoming.variety = OrderVariety.NORMAL
                 incoming.is_paper = False
                 managed = ManagedOrder(
                     order_id=incoming.order_id,
@@ -345,6 +355,14 @@ class OrderManager:
                 if incoming_filled < managed.last_reported_filled_qty:
                     return managed
 
+                # Preserve valid order variety if broker stream/book omits or overrides it
+                if incoming.variety not in VALID_ORDER_VARIETIES:
+                    incoming.variety = (
+                        managed.order.variety
+                        if managed.order.variety in VALID_ORDER_VARIETIES
+                        else OrderVariety.NORMAL
+                    )
+
                 incoming.is_paper = False
                 managed.order = incoming
                 managed.updated_at = now(IST)
@@ -352,7 +370,7 @@ class OrderManager:
             pending_events = self._collect_state_transitions_locked(managed)
 
         for kind, extra in pending_events:
-            await self._emit_order_event(
+            self._emit_order_event(
                 managed,
                 event_kind=kind,
                 extra_meta={**(extra or {}), "update_source": source},
@@ -414,7 +432,7 @@ class OrderManager:
 
         return events
 
-    async def _emit_order_event(
+    def _emit_order_event(
         self,
         managed: ManagedOrder,
         *,
@@ -433,7 +451,7 @@ class OrderManager:
         if extra_meta:
             meta.update(extra_meta)
 
-        await self._msg_bus.publish(
+        self._msg_bus.publish(
             topic=Topic.ORDER_UPDATE,
             payload=managed.order,
             key=managed.strategy_id,
@@ -502,9 +520,9 @@ class OrderManager:
             self._orders[order_id] = managed
             pending_events = self._collect_state_transitions_locked(managed)
 
-        await self._emit_order_event(managed, event_kind="SUBMITTED")
+        self._emit_order_event(managed, event_kind="SUBMITTED")
         for kind, extra in pending_events:
-            await self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
+            self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
         return managed
 
     async def _modify_paper_order(
@@ -533,7 +551,7 @@ class OrderManager:
             managed.order.updated_at = ts
             managed.updated_at = ts
 
-        await self._emit_order_event(managed, event_kind="MODIFIED")
+        self._emit_order_event(managed, event_kind="MODIFIED")
 
         if managed.order.order_type == OrderType.MARKET:
             fill_price = managed.order.price or await self._broker.get_ltp(
@@ -547,7 +565,7 @@ class OrderManager:
                 pending_events = self._collect_state_transitions_locked(managed)
 
             for kind, extra in pending_events:
-                await self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
+                self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
 
         return managed
 
@@ -562,7 +580,7 @@ class OrderManager:
             pending_events = self._collect_state_transitions_locked(managed)
 
         for kind, extra in pending_events:
-            await self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
+            self._emit_order_event(managed, event_kind=kind, extra_meta=extra)
         return managed
 
     # ------------------------------------------------------------------
