@@ -15,13 +15,14 @@ from edge.services.logging_service import LoggingService
 from edge.services.order_manager import OrderManager
 from edge.services.order_streamer import OrderStreamer
 from edge.services.position_manager import PositionManager
+from edge.services.strategy_manager import StrategyManager
 from edge.services.tick_streamer import TickStreamer
 
 logger = logging.getLogger("edge.app")
 
 
 class Application:
-    """Top-level composition root wiring core services, broker client, and streamers."""
+    """Top-level composition root wiring core services, broker client, streamers, and strategies."""
 
     def __init__(
         self,
@@ -82,6 +83,18 @@ class Application:
             msg_bus=self.msg_bus,
             scheduler=self.scheduler,
         )
+        self.strategy_manager = StrategyManager(
+            broker_client=self.broker_client,
+            msg_bus=self.msg_bus,
+            order_manager=self.order_manager,
+            position_manager=self.position_manager,
+            tick_streamer=self.tick_streamer,
+            candle_streamer=self.candle_streamer,
+            scheduler=self.scheduler,
+        )
+        self._auto_start_strategies = self.strategy_manager.load_from_config(
+            self.config_service.get("strategies", {})
+        )
 
         self._started = False
 
@@ -97,9 +110,14 @@ class Application:
         await self.broker_client.initialize(force_refresh_instruments=force_refresh_instruments)
         await self.msg_bus.initialize()
         await self.position_manager.start()
+        try:
+            await self.position_manager.reconcile_with_broker()
+        except Exception:
+            logger.warning("Initial startup position reconciliation failed; will retry on sync/reconnect.")
         await self.scheduler.start()
         await self.order_streamer.start()
         await self.tick_streamer.start()
+        await self.strategy_manager.start_enabled(self._auto_start_strategies)
         self._started = True
         logger.info("Edge application started successfully.")
 
@@ -108,6 +126,7 @@ class Application:
             return
 
         logger.info("Stopping Edge application...")
+        await self.strategy_manager.stop_all()
         await self.candle_streamer.stop_all()
         await self.tick_streamer.stop()
         await self.order_streamer.stop()

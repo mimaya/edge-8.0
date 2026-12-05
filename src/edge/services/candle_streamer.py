@@ -30,6 +30,44 @@ def next_candle_boundary(interval_minutes: int, delay_seconds: float = 2.0) -> d
     return next_close
 
 
+def is_candle_completed(
+    candle: Candle,
+    interval_minutes: int,
+    *,
+    as_of: datetime | None = None,
+) -> bool:
+    """Returns True when `candle.timestamp + interval_minutes <= as_of` in IST."""
+    ref_time = ensure_tz(as_of or now(IST), IST)
+    candle_start = ensure_tz(candle.timestamp, IST)
+    bar_end = candle_start + timedelta(minutes=int(interval_minutes))
+    return bar_end <= ref_time
+
+
+def select_signal_candle(
+    candles: list[Candle],
+    interval_minutes: int,
+    *,
+    completed_flags: list[bool] | None = None,
+    as_of: datetime | None = None,
+) -> Candle | None:
+    """
+    Selects the most recent closed candle from a chronological buffer:
+    - Returns `candles[-1]` if the latest bar is completed.
+    - Otherwise falls back to `candles[-2]` (last-but-one) when at least 2 bars exist.
+    """
+    if not candles:
+        return None
+    if len(candles) == 1:
+        return candles[0]
+
+    if completed_flags and len(completed_flags) == len(candles):
+        last_done = bool(completed_flags[-1])
+    else:
+        last_done = is_candle_completed(candles[-1], interval_minutes, as_of=as_of)
+
+    return candles[-1] if last_done else candles[-2]
+
+
 @dataclass(slots=True)
 class _Registration:
     reg_id: str
@@ -75,7 +113,7 @@ class CandleStreamer:
     - Seeds a rolling `deque(maxlen=buffer_size)` on initial run and fetches only delta bars
       from `last_published_ts` forward on subsequent bar closes.
     - Publishes `list[Candle]` (chronological: oldest -> newest) onto `Topic.CANDLE`
-      whenever a new bar closes.
+      alongside per-bar `completed_flags` and `latest_completed` metadata.
     - Isolates subscriber lifecycle via unique string `reg_id` handles.
     """
 
@@ -238,6 +276,22 @@ class CandleStreamer:
         """Manually triggers a poll for an active stream (useful for smoke tests)."""
         await self._on_bar_close(stream_key)
 
+    def get_buffer(
+        self,
+        exchange: str,
+        symbol: str,
+        interval: int,
+    ) -> list[tuple[Candle, bool]]:
+        """Returns `(candle, completed)` pairs currently held for an active stream."""
+        stream = self._streams.get(self.stream_key_for(exchange, symbol, interval))
+        if stream is None:
+            return []
+        eval_time = now(IST)
+        return [
+            (c, is_candle_completed(c, stream.interval, as_of=eval_time))
+            for c in stream.buffer
+        ]
+
     def list_registrations(self) -> list[dict]:
         """Returns a snapshot of all active registrations and buffer fill levels."""
         return [
@@ -322,7 +376,14 @@ class CandleStreamer:
                 )
                 return
 
+            eval_time = now(IST)
             payload = list(stream.buffer)
+            completed_flags = [
+                is_candle_completed(c, stream.interval, as_of=eval_time)
+                for c in payload
+            ]
+            latest_completed = completed_flags[-1]
+
             self._msg_bus.publish(
                 topic=Topic.CANDLE,
                 payload=payload,
@@ -334,15 +395,18 @@ class CandleStreamer:
                     "interval": stream.interval,
                     "count": len(payload),
                     "new_bars": new_bars,
+                    "latest_completed": latest_completed,
+                    "completed_flags": completed_flags,
                 },
             )
             logger.info(
-                "Published candle buffer | stream=%s new_bars=%d total_bars=%d ts=%s close=%.2f",
+                "Published candle buffer | stream=%s new_bars=%d total_bars=%d ts=%s close=%.2f completed=%s",
                 stream.stream_key,
                 new_bars,
                 len(payload),
                 payload[-1].timestamp.isoformat(),
                 payload[-1].close,
+                latest_completed,
             )
 
     async def _fetch_candles(

@@ -39,6 +39,7 @@ class ManagedOrder:
     order_id: str
     strategy_id: str
     order: Order
+    group_id: str | None = None
     is_paper: bool = False
     last_reported_filled_qty: float = 0.0
     terminal_emitted: bool = False
@@ -59,6 +60,7 @@ class ManagedOrder:
         return {
             "order_id": self.order_id,
             "strategy_id": self.strategy_id,
+            "group_id": self.group_id,
             "is_paper": self.is_paper,
             "is_terminal": self.is_terminal,
             "created_at": self.created_at.isoformat(),
@@ -115,9 +117,11 @@ class OrderManager:
         request: CreateOrderRequest,
         *,
         strategy_id: str = "manual",
+        group_id: str | None = None,
     ) -> ManagedOrder:
         exchange = request.exchange.strip().upper()
         symbol = request.symbol.strip().upper()
+        normalized_group = group_id.strip() if group_id and group_id.strip() else None
 
         instrument = self._broker.get_instrument_by_symbol(exchange, symbol)
         if instrument is None:
@@ -131,7 +135,7 @@ class OrderManager:
                 f"Quantity {request.quantity} for {exchange}:{symbol} must be a multiple of lot_size ({instrument.lot_size})"
             )
 
-        effective_tag = (request.order_tag or strategy_id)[:19]
+        effective_tag = (request.order_tag or normalized_group or strategy_id)[:19]
         tagged_request = CreateOrderRequest(
             exchange=exchange,
             symbol=symbol,
@@ -150,7 +154,12 @@ class OrderManager:
         )
 
         if tagged_request.paper:
-            return await self._place_paper_order(strategy_id, tagged_request, instrument.lot_size)
+            return await self._place_paper_order(
+                strategy_id,
+                tagged_request,
+                instrument.lot_size,
+                group_id=normalized_group,
+            )
 
         order_id = await self._broker.place_order(tagged_request)
         ts = now(IST)
@@ -181,6 +190,7 @@ class OrderManager:
             order_id=order_id,
             strategy_id=strategy_id,
             order=initial_order,
+            group_id=normalized_group,
             is_paper=False,
             created_at=ts,
             updated_at=ts,
@@ -191,8 +201,9 @@ class OrderManager:
 
         self._emit_order_event(managed, event_kind="SUBMITTED")
         logger.info(
-            "Order placed | strategy=%s order_id=%s %s %s:%s qty=%d",
+            "Order placed | strategy=%s group=%s order_id=%s %s %s:%s qty=%d",
             strategy_id,
+            normalized_group or "-",
             order_id,
             tagged_request.side.value,
             exchange,
@@ -234,7 +245,9 @@ class OrderManager:
                     updated_at=ts,
                 )
                 if order_obj.variety not in VALID_ORDER_VARIETIES:
-                    order_obj.variety = request.variety if request.variety in VALID_ORDER_VARIETIES else OrderVariety.NORMAL
+                    order_obj.variety = (
+                        request.variety if request.variety in VALID_ORDER_VARIETIES else OrderVariety.NORMAL
+                    )
                 managed = ManagedOrder(
                     order_id=order_id,
                     strategy_id=owner_id,
@@ -355,7 +368,6 @@ class OrderManager:
                 if incoming_filled < managed.last_reported_filled_qty:
                     return managed
 
-                # Preserve valid order variety if broker stream/book omits or overrides it
                 if incoming.variety not in VALID_ORDER_VARIETIES:
                     incoming.variety = (
                         managed.order.variety
@@ -443,6 +455,7 @@ class OrderManager:
             "event": event_kind,
             "order_id": managed.order_id,
             "strategy_id": managed.strategy_id,
+            "group_id": managed.group_id,
             "exchange": managed.order.exchange,
             "symbol": managed.order.symbol,
             "status": managed.order.status.value,
@@ -468,6 +481,8 @@ class OrderManager:
         strategy_id: str,
         req: CreateOrderRequest,
         lot_size: int,
+        *,
+        group_id: str | None = None,
     ) -> ManagedOrder:
         ts = now(IST)
         order_id = f"paper_{uuid.uuid4().hex[:12]}"
@@ -511,6 +526,7 @@ class OrderManager:
             order_id=order_id,
             strategy_id=strategy_id,
             order=order_obj,
+            group_id=group_id,
             is_paper=True,
             created_at=ts,
             updated_at=ts,
@@ -594,11 +610,14 @@ class OrderManager:
         self,
         *,
         strategy_id: str | None = None,
+        group_id: str | None = None,
         active_only: bool = False,
     ) -> list[ManagedOrder]:
         orders = list(self._orders.values())
         if strategy_id is not None:
             orders = [o for o in orders if o.strategy_id == strategy_id]
+        if group_id is not None:
+            orders = [o for o in orders if o.group_id == group_id]
         if active_only:
             orders = [o for o in orders if not o.is_terminal]
         return orders
